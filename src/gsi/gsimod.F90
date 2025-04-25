@@ -80,7 +80,11 @@
 ! CCH
   use radinfo, only: situ_oberr_infla_all, situ_oberr_infla_only_scatter_wind, channel_sensitivity_test, & 
                      ng_error_amsua, ng_error_atms, io_cloud_bc_amsua, io_cloud_bc_atms, &
-                     io_ng_table_interp, predictor_amsua, predictor_atms, save_radjac_anyway, every_5th_scan_atms
+                     io_ng_table_interp, predictor_amsua, predictor_atms, use_symcld_gross_error_check, &
+                     save_radjac_anyway, every_5th_scan_atms, &
+                     varbc_data_control, cld_cld_varbc_constraint, &
+                     io_cloud_pred_in_varbc, cloud_pred_in_varbc, cloud_pred_form_in_varbc, &
+                     use_bc_clw_for_cloud_mismatch, use_bc_clw_for_cldpred_in_err_variance
 
   use ozinfo, only: diag_ozone,init_oz
   use aeroinfo, only: diag_aero, init_aero, init_aero_vars, final_aero_vars
@@ -844,7 +848,11 @@
        l_use_dbz_directDA, l_use_rw_columntilt, ta2tb, optconv, &
        situ_oberr_infla_all, situ_oberr_infla_only_scatter_wind, channel_sensitivity_test, &
        ng_error_amsua, ng_error_atms, io_cloud_bc_amsua, io_cloud_bc_atms, io_ng_table_interp, &
-       predictor_amsua, predictor_atms, save_radjac_anyway, every_5th_scan_atms, &
+       predictor_amsua, predictor_atms, use_symcld_gross_error_check, &
+       save_radjac_anyway, every_5th_scan_atms, &
+       varbc_data_control, cld_cld_varbc_constraint, &
+       io_cloud_pred_in_varbc, cloud_pred_in_varbc, cloud_pred_form_in_varbc, use_bc_clw_for_cloud_mismatch, &
+       use_bc_clw_for_cldpred_in_err_variance, &
        r_hgt_fed
 
 ! GRIDOPTS (grid setup variables,including regional specific variables):

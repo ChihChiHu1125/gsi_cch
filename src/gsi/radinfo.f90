@@ -131,8 +131,16 @@ module radinfo
   public :: ng_error_amsua, ng_error_atms, io_cloud_bc_amsua, io_cloud_bc_atms
   public :: io_ng_table_interp
   public :: predictor_amsua, predictor_atms
+  public :: use_symcld_gross_error_check
   public :: save_radjac_anyway
   public :: every_5th_scan_atms
+  public :: varbc_data_control
+  public :: cld_cld_varbc_constraint
+  public :: io_cloud_pred_in_varbc
+  public :: cloud_pred_in_varbc
+  public :: cloud_pred_form_in_varbc
+  public :: use_bc_clw_for_cloud_mismatch
+  public :: use_bc_clw_for_cldpred_in_err_variance
 
   integer(i_kind),parameter:: numt = 33   ! size of AVHRR bias correction file
   integer(i_kind),parameter:: ntlapthresh = 100 ! threshhold value of cycles if tlapmean update is needed
@@ -252,8 +260,16 @@ module radinfo
   logical :: io_ng_table_interp
   logical :: save_radjac_anyway
   logical :: every_5th_scan_atms
+  logical :: use_symcld_gross_error_check
+  logical :: io_cloud_pred_in_varbc
+  logical :: use_bc_clw_for_cloud_mismatch
+  logical :: use_bc_clw_for_cldpred_in_err_variance
+
   character(len=30):: predictor_amsua, predictor_atms
+  character(len=30):: cloud_pred_in_varbc, cloud_pred_form_in_varbc
   character(len=20):: channel_sensitivity_test
+  character(len=100):: varbc_data_control
+  real(r_kind) :: cld_cld_varbc_constraint
 
   integer(i_kind) :: cloud_mask_option
   integer(i_kind) :: nsigradjac, nvarjac
@@ -322,7 +338,8 @@ contains
     retrieval = .false.     ! .true. = apply physical SST retrieval with AVHRR data
     diag_rad = .true.       ! .true.=generate radiance diagnostic file
     mype_rad = 0            ! mpi task to collect and print radiance use information on/from
-    npred=7                 ! number of bias correction predictors
+    npred=7                 ! (basic) number of bias correction predictors, the number will increase if certain criteria met
+                            ! e.g., if adp_anglebc, npred+=4, if emiss_bc npred+=1, etc (see below)
     tzr_qc = 1              ! 0 = no Tz ret in gsi; 1 = retrieve and applied to QC
     tzr_bufrsave = .false.  ! .true.=generate bufr file for Tz retrieval
     diag_version= 40000     ! default version of diag files
@@ -351,6 +368,33 @@ contains
 ! CCH
     situ_oberr_infla_all               = .true.  ! situation-dependent obs error inflation for amsua, atms (zhu2016)
     situ_oberr_infla_only_scatter_wind = .false. ! only use the scattering and wind criteria for obs error inflation
+
+    varbc_data_control = 'default'    ! a new handle to separate the SDOEI and varbc data control, which was 
+                                      ! originally controlled by cld_rbc_idx
+                                      ! This new test add a new handle cld_rbc_idx_varbc
+                                      !
+                                      ! default  = using the original VarBC as in Zhu 2016 
+                                      !            (i.e., cld_rbc_idx_varbc is not doing anything)
+                                      ! only_clr_clr = a very restrictive approach (least amount of data goes into VarBC). 
+                                      !                Only use obs=clear, model=clear observations in VarBC
+                                      ! clr_clr_and_cld_cld = a slightly more restrictive approach than default.
+                                      !                       Use obs=clear,  model=clear and 
+                                      !                           obs=cloudy, model=cloudy with |obs-model|<=cld_cld_varbc_constraint
+                                      ! clr_clr_and_cld_cld_low = use "clr_clr_and_cld_cld" approach only for lower tropospheric sensitive channels 
+                                      !                           use "default" for the other all-sky channels
+
+   use_bc_clw_for_cloud_mismatch = .true.          ! whether using bias corrected TB to define the model CLW for VarBC data control
+   use_bc_clw_for_cldpred_in_err_variance = .true. ! whether using bias corrected TB to define the model CLW for calculating the symmetric cloud 
+                                                   ! when assigning the error variance 
+
+    cld_cld_varbc_constraint = 0.05_r_kind ! definition for "cloudy-consistent" data for varbc (see varbc_data_control)
+
+    io_cloud_pred_in_varbc   = .false.    ! whether or not using cloud predictors in varbc
+    cloud_pred_in_varbc      = 'sym_cld'  ! if io_cloud_pred_in_varbc = .true. what cloud predictor is used
+    cloud_pred_form_in_varbc = '4th_poly' ! the form of cloud predictor.
+                                          ! 4th_poly  = fourth order polynomial
+                                          ! tri_piece = triangular piecewise function 
+
     channel_sensitivity_test = 'None' ! channel sensitivity test for the all-sky amsua/atms channels
                                       ! None     = no test
                                       ! amsua_1  = only turn off SDOEI for amusa ch1 and atms ch1
@@ -367,14 +411,19 @@ contains
                                       ! atms_21  = atms ch21
                                       ! atms_22  = atms ch22
 
-    ng_error_amsua = .false.  ! true = non-Gaussian error; false = original cloud-depednent error
-    ng_error_atms  = .false.  ! true = non-Gaussian error; false = original cloud-depednent error
-    io_cloud_bc_amsua = .false. ! if false, then the mode of the non-Gaussian observation error pdf will be re-centered at zero
-    io_cloud_bc_atms  = .false. ! if false, then the mode of the non-Gaussian observation error pdf will be re-centered at zero
-    io_ng_table_interp = .false. ! if true, will use interpolated stdev between the discretized cloud bins
-    predictor_amsua = 'sym_cld' ! the predictor for obs error model for AMSUA. Currently available: 'sym_cld', 'obs_cld', 'no_pred'
-    predictor_atms  = 'sym_cld' ! the predictor for obs error model for ATMS.  Currently available: 'sym_cld', 'obs_cld', 'no_pred'
-    save_radjac_anyway = .false. ! if true, then save the radiance jacobian for AMSU-A and ATMS (regardless of which mode is used)
+    ng_error_amsua     = .false.   ! true = non-Gaussian error; false = original cloud-depednent error
+    ng_error_atms      = .false.   ! true = non-Gaussian error; false = original cloud-depednent error
+    io_cloud_bc_amsua  = .false.   ! if false, then the mode of the non-Gaussian observation error pdf will be re-centered at zero
+    io_cloud_bc_atms   = .false.   ! if false, then the mode of the non-Gaussian observation error pdf will be re-centered at zero
+    io_ng_table_interp = .false.   ! if true, will use interpolated stdev between the discretized cloud bins
+    predictor_amsua    = 'sym_cld' ! the predictor for obs error model for AMSUA. Currently available: 'sym_cld', 'obs_cld', 'no_pred'
+    predictor_atms     = 'sym_cld' ! the predictor for obs error model for ATMS.  Currently available: 'sym_cld', 'obs_cld', 'no_pred'
+    use_symcld_gross_error_check = .false.  ! if true, will use the original symmetric cloud for QC and gross error check 
+                                            ! (e.g., 3 times of the symmetric error) for both all-sky amsua and atms channels
+                                            ! This option only matters when ng_error_amsua or ng_error_atms is set true
+                                            !             should not change anything if both ng_error_amsua, ng_error_atms = false
+
+    save_radjac_anyway  = .false. ! if true, then save the radiance jacobian for AMSU-A and ATMS (regardless of which mode is used)
     every_5th_scan_atms = .false. ! if true, then ONLY use every 5th scan position data for ATMS assimilation
 
 
@@ -469,6 +518,20 @@ contains
 !        call set_radiag ('version',30303,ier)
         call set_radiag ('version',40000,ier)
     endif
+    ! CCH: add cloud predictor for all-sky AMSUA, ATMS channels
+    if (io_cloud_pred_in_varbc) then
+       select case(trim(cloud_pred_form_in_varbc))
+          case('4th_poly')
+            npred=npred+4
+          case('tri_piece')
+            npred=npred+7
+       end select
+    endif
+
+    ! CCH:
+    if (mype==0) write(6,*) 'CCH: RADINFO: io_cloud_pred_in_varbc, cloud_pred_form_in_varbc, npred = ', &
+                                           io_cloud_pred_in_varbc, cloud_pred_form_in_varbc, npred
+
     
 !   inquire about variables in guess
     mxlvs = 0
@@ -733,6 +796,8 @@ contains
 
     integer(i_kind) binary_iextra_det(10)
 
+    character(len=100) :: fmt_abias ! CCH: dynamical format for abias and abias_pc out to fort.207
+
     data lunin / 49 /
 
 !============================================================================
@@ -961,9 +1026,24 @@ contains
 
           if (mype==mype_rad) then
              write(iout_rad,*)'RADINFO_READ:  read satbias_pc file'
+
+             ! CCH:
+             ! Also record the (prior) error variance of VarBC coefficients into iout_rad (fort.207)
+             ! which will be combined into gsistat in archive 
+
+             ! dynamically adjust the format 140:
+             write(fmt_abias, '(A,I0,A)') '(I4,1x,a20,', npred, 'f12.6)'
+
              do j=1,jpch_rad
-                if(.not. nfound(j))write(iout_rad,*) 'RADINFO_READ: ***WARNING instrument/channel ',&
+                if (nfound(j)) then
+                   !write(iout_rad,140) j,trim(nusis(j)),(varA(n,j),n=1,npred)
+                   write(iout_rad,trim(fmt_abias)) j,trim(nusis(j)),(varA(n,j),n=1,npred)
+                else
+                   write(iout_rad,*) 'RADINFO_READ: ***WARNING instrument/channel ',&
                      nusis(j),nuchan(j),' not found in satbias_pc file - set to zero '
+                !if(.not. nfound(j))write(iout_rad,*) 'RADINFO_READ: ***WARNING instrument/channel ',&
+                !     nusis(j),nuchan(j),' not found in satbias_pc file - set to zero '
+                endif
              end do
           end if
        else
@@ -1206,15 +1286,22 @@ contains
        endif
 
        if (mype==mype_rad) then
+
+       ! CCH: dynamically adjust the format 140:
+       write(fmt_abias, '(A,I0,A)') '(I4,1x,a20,', npred, 'f12.6)'
+
           write(iout_rad,*)'RADINFO_READ:  guess air mass bias correction coefficients below'
           do j=1,jpch_rad
              if (nfound(j)) then
-                write(iout_rad,140) j,trim(nusis(j)),(predx(n,j),n=1,npred)
+                !write(iout_rad,140) j,trim(nusis(j)),(predx(n,j),n=1,npred)
+                write(iout_rad,trim(fmt_abias)) j,trim(nusis(j)),(predx(n,j),n=1,npred)
+
              else
                 write(iout_rad,*) '***WARNING instrument/channel ',&
                 nusis(j),nuchan(j),' not found in satbias_in file - set to zero '
              endif
           end do
+
 140       format(i4,1x,a20,12f12.6)
 
        endif

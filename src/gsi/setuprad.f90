@@ -301,7 +301,11 @@ contains
 ! CCH
   use radinfo, only: situ_oberr_infla_all, situ_oberr_infla_only_scatter_wind, &
                      ng_error_amsua, ng_error_atms, io_cloud_bc_amsua, io_cloud_bc_atms, &
-                     io_ng_table_interp, predictor_amsua, predictor_atms, save_radjac_anyway
+                     io_ng_table_interp, predictor_amsua, predictor_atms, use_symcld_gross_error_check, &
+                     save_radjac_anyway, &
+                     channel_sensitivity_test, &
+                     varbc_data_control, io_cloud_pred_in_varbc, cloud_pred_in_varbc, cloud_pred_form_in_varbc, &
+                     use_bc_clw_for_cloud_mismatch, use_bc_clw_for_cldpred_in_err_variance
 
   use qcmod, only: setup_tzr_qc,ifail_scanedge_qc,ifail_outside_range
   use qcmod, only: iasi_cads, cris_cads
@@ -402,6 +406,8 @@ contains
   real(r_kind),dimension(nchanl):: err2,tbc0,tb_obs0,raterr2,wgtjo
   real(r_kind),dimension(nchanl):: varinv0,diagadd
   real(r_kind),dimension(nchanl):: varinv,varinv_use,error0,errf,errf0
+  real(r_kind),dimension(nchanl):: error_sym_cld ! CCH: a copy of the symmetric cloud error
+
   real(r_kind),dimension(nchanl):: tb_obs,tbc,tbcnob,tlapchn,tb_obs_sdv
   real(r_kind),dimension(nchanl):: tnoise,tnoise_cld
   real(r_kind),dimension(nchanl):: emissivity,ts,emissivity_k
@@ -416,10 +422,29 @@ contains
   real(r_kind),dimension(nsig+1):: prsitmp
   real(r_kind),dimension(nchanl):: chan_level
   real(r_kind),dimension(nchanl):: weightmax
+
+  ! CCH:: added 2024/08/22
+  ! add new handle to separate the effect of 
+  ! (1) SDOEI: i.e., when cld_rbc_idx = 0, add additional inflation (see qc_amsua for detail)
+  ! (2) varbc: whether the obs goes into varbc for minimization or not
+  ! Note that now, 
+  ! cld_rbc_idx      : control for the SDOEI
+  ! cld_rbc_idx2     : (used for GMI, not for this test)
+  ! cld_rbc_idx_varbc: control for whether the obs goes into varbc 
   real(r_kind),dimension(nchanl):: cld_rbc_idx,cld_rbc_idx2
+  real(r_kind),dimension(nchanl):: cld_rbc_idx_varbc
+
+  ! CCH: cloud predictor for varbc 
+  real(r_kind) :: cld_pred
+
+  ! dummy vars for triangular piecewise predictor
+  integer(i_kind) :: pp
+  real(r_kind)    :: xl, xc, xr
+
   real(r_kind),dimension(nchanl):: tcc         
   real(r_kind) :: ptau5deriv, ptau5derivmax
   real(r_kind) :: clw_guess,clw_guess_retrieval,ciw_guess,clw_avg
+  real(r_kind) :: clw_guess_retrieval_nobc ! CCH: retrieved CLW using nobc brightness temperature
   real(r_kind) :: rain_guess,snow_guess,graupel_guess
   real(r_kind),dimension(:), allocatable :: rsqrtinv
   real(r_kind),dimension(:), allocatable :: rinvdiag
@@ -458,6 +483,7 @@ contains
 
   ! CCH: if save_jacobian, also output surface wind (uu5, vv5) for diagnostic
   !                                    surface wind Jacobian (u_jac, v_jac)
+  logical :: save_jacobian_CCH
   real(r_kind)                    :: u_in,  v_in
   real(r_kind), dimension(nchanl) :: u_jac, v_jac
 
@@ -471,6 +497,7 @@ contains
 
 ! CCH
   integer(i_kind) :: amsua_ng_chanls(6), atms_ng_chanls(13)
+  integer(i_kind) :: amsua_allsky_chanls(6), atms_allsky_chanls(13)
 
 ! variables added for CADS
   real(r_kind),dimension(7,nobs)   :: imager_cluster_fraction
@@ -489,11 +516,12 @@ contains
   radhead => obsLL(:)
 
   save_jacobian = rad_diagsave .and. jiter==jiterstart .and. lobsdiag_forenkf
+  save_jacobian_CCH = .false.
 
   ! CCH: save the jacobian for amsua and atms
   if (save_radjac_anyway) then
      if ((obstype == 'amsua').or.(obstype == 'atms')) then
-         save_jacobian = .true.
+         save_jacobian_CCH = .true.
      endif
   endif
 
@@ -997,7 +1025,7 @@ contains
           ! and jacobian0 is defined on the crtm level (msig)
 
           !if (allsky_verbose) then
-          if (save_jacobian) then
+          if (save_jacobian_CCH) then
 
              call call_crtm(obstype,dtime,data_s(:,n),nchanl,nreal,ich, &
                   tvp,qvp,qs,clw_guess,ciw_guess,rain_guess,snow_guess,graupel_guess, &
@@ -1285,6 +1313,13 @@ contains
               end if
            end if
 
+!          CCH ::  additional cloud predictor BC 
+!          Ques: should cloud predictor depend on varBC?
+!          Currently, the bias-corrected TB are used to calculate the cloud proxy
+!          So the additional cloud predictor BC should be applied later
+!          If cloud proxy is calculated by raw CRTM TB, i.e., cloud proxy is calculated before varBC
+!          then cloud BC should be applied here
+
 !          Zero out air mass terms if required
            do j=2, npred-angord                              
               pred(j,i)=pred(j,i)*air_rad(mm)
@@ -1360,6 +1395,8 @@ contains
 !       Compute retrieved microwave cloud liquid water and 
 !       assign cld_rbc_idx for bias correction in allsky conditions
         cld_rbc_idx=one
+        cld_rbc_idx_varbc=one  ! CCH: initialize varbc data control variable
+
         cld_rbc_idx2=zero
         if (radmod%lcloud_fwd .and. radmod%ex_biascor .and. eff_area) then
            ierrret=0
@@ -1380,14 +1417,121 @@ contains
            end do
 
            if(amsua.or.atms) then
-              call ret_amsua(tsim_bc,nchanl,tsavg5,zasat,clw_guess_retrieval,ierrret,atms)
+              ! a potential fix (2024/09/30)
+              ! retrieve CLW using "partial bias corrected TB (tsim_bc)" 
+              ! which does not include (1) angle bias correction (2) cloud bias correction:
+              call ret_amsua(tsim_bc,nchanl,tsavg5,zasat,clw_guess_retrieval,     ierrret,atms)
+
+              ! also retrieve CLW using raw TB output from CRTM:
+              call ret_amsua(tsim,   nchanl,tsavg5,zasat,clw_guess_retrieval_nobc,ierrret,atms)
+
+!             CCH: add cloud predictor for all-sky AMSUA and ATMS channels
+              if (io_cloud_pred_in_varbc) then  ! if true, then pred(9:-4,i) will be used for cloud predictors
+
+                 if ( trim(varbc_data_control) == 'clr_clr_and_cld_cld_low' ) then
+                    amsua_allsky_chanls = (/1,2,3,4,15, -99/)
+                    atms_allsky_chanls  = (/1,2,3,4,5,16, -99, -99, -99, -99, -99, -99, -99/)
+                 elseif ( trim(varbc_data_control) == 'clr_clr_and_cld_cld' ) then
+                    amsua_allsky_chanls = (/1,2,3,4,5,15/)
+                    atms_allsky_chanls  = (/1,2,3,4,5,6,16,17,18,19,20,21,22/)
+                 elseif ( trim(varbc_data_control) == 'default' ) then  ! This option is used to test using the original VarBC data control
+                                                                        ! simply the effect of adding cloud predictor
+                    amsua_allsky_chanls = (/1,2,3,4,15, -99/)
+                    atms_allsky_chanls  = (/1,2,3,4,5,16, -99, -99, -99, -99, -99, -99, -99/)
+                 endif
+ 
+                 select case (trim(cloud_pred_in_varbc))  ! define the cloud predictor for varBC
+                    case ('sym_cld')
+                       cld_pred = 0.5*(clw_guess_retrieval + clw_obs)
+
+                    case ('sym_cld_nobc')
+                       cld_pred = 0.5*(clw_guess_retrieval_nobc + clw_obs)
+
+                    case ('model_cld')
+                       cld_pred = clw_guess_retrieval
+
+                    case ('model_cld_nobc')
+                       cld_pred = clw_guess_retrieval_nobc
+
+                    case ('obs_cld')
+                       cld_pred = clw_obs
+
+                    case default
+                       cld_pred = 0  ! not activate for now
+
+                 end select
+
+                 if ( amsua .or. atms ) then
+                    do i=1,nchanl
+                       if ( (ANY(amsua_allsky_chanls == i) .and. amsua) .or. &
+                            (ANY(atms_allsky_chanls  == i) .and. atms ) ) then
+
+                          ! CCH (2024/12/24)
+                          ! add options to choose the form of cloud predictors p(x)  
+                          select case (trim(cloud_pred_form_in_varbc)) ! select the form of the predictor  
+
+                             case('tri_piece') ! triangular piecewise function
+                                ! as a preliminary test, use a hard coded xc = [0.1, 0.2, ..., 0.7]
+                                do pp = 1,7
+
+                                   xc = 0.1*pp ! center
+                                   if (pp==7) then
+                                     xl = xc-0.1 
+                                     xr = 1000.0 ! so the right part almost looks like a flat line
+                                   else
+                                     xl = xc - 0.1
+                                     xr = xc + 0.1
+                                   endif
+
+                                   pred(8+pp,i) = triangular_piecewise_predictor(cld_pred, xl, xc, xr) 
+
+                                   ! additional cloud predictor bias correction on O-B
+                                   tbc(i)     = tbc(i) - pred(8+pp,i)*predchan(8+pp,i)
+                                   tsim_bc(i) = tsim_bc(i) + pred(8+pp,i)*predchan(8+pp,i)
+                                enddo
+
+                             case('4th_poly')  ! fourth order polynomial
+                                pred(9,i)  = cld_pred
+                                pred(10,i) = cld_pred**2
+                                pred(11,i) = cld_pred**3
+                                pred(12,i) = cld_pred**4
+                                ! additional cloud predictor bias correction on O-B (B_bc=B+bc, so O-B_bc = O-B-bc)
+                                tbc(i)=tbc(i) - pred(9,i) *predchan(9,i)  - pred(10,i)*predchan(10,i) &
+                                              - pred(11,i)*predchan(11,i) - pred(12,i)*predchan(12,i)
+
+                                ! a potential fix  (2024/09/30)
+                                ! also bias correct tsim_bc:
+                                tsim_bc(i) = tsim_bc(i) + pred(9,i) *predchan(9,i)  + pred(10,i)*predchan(10,i) &
+                                                        + pred(11,i)*predchan(11,i) + pred(12,i)*predchan(12,i)
+                          end select
+
+                       endif
+                    enddo
+
+                    ! potential fix (2024/09/30)
+                    ! CLW should have already been updated (implicitly?!) within radiance_ex_biascor
+                    ! using the latest value of tsim_bc
+                    ! I feel it's more reasonable to update CLW here in setuprad (?)
+                    ! update the retrieved CLW using the new tsim_bc:
+                    call ret_amsua(tsim_bc,nchanl,tsavg5,zasat,clw_guess_retrieval, ierrret,atms)
+                 endif
+
+              endif
+
+
            else if(gmi) then
               call gmi_37pol_diff(tsim(6),tsim(7),tsim_clr(6),tsim_clr(7),clw_guess_retrieval,ierrret)
               call gmi_37pol_diff(tb_obs(6),tb_obs(7),tsim_clr(6),tsim_clr(7),clw_obs,ierrret)
            end if
+
+
            if (radmod%ex_obserr=='ex_obserr1') then
-              call radiance_ex_biascor(radmod,nchanl,tsim_bc,tsavg5,zasat, &
-                       clw_guess_retrieval,clw_obs,cld_rbc_idx,ierrret)
+           
+              ! CCH: add new arguments :: cld_rbc_idx_varbc, use_bc_clw_for_cloud_mismatch
+              call radiance_ex_biascor(radmod,nchanl,tsim,tsim_bc,tsavg5,zasat, &
+                                       clw_guess_retrieval,clw_obs,cld_rbc_idx,ierrret, &
+                                       use_bc_clw_for_cloud_mismatch, cld_rbc_idx_varbc)
+                                  
 !          else if (radmod%ex_obserr=='ex_obserr2') then     ! comment out for now, need to be tested
 !             call radiance_ex_biascor(radmod,nchanl,cldeff_obs,cldeff_fg,cld_rbc_idx)
 !          end if
@@ -1443,27 +1587,74 @@ contains
            errf0(i) = error0(i)
         end do
 
+        error_sym_cld = error0 ! make a copy of the original error (for sensors/obs that do not enter the following block)
+
 !       Assign observation error for all-sky radiances 
         if (radmod%lcloud_fwd .and. eff_area)  then
            if (radmod%ex_obserr=='ex_obserr1') then
 
               ! CCH: do not change the original function
-                            
-              call radiance_ex_obserr(radmod,nchanl,clw_obs,clw_guess_retrieval,tnoise,tnoise_cld,error0)
+              if ( use_bc_clw_for_cldpred_in_err_variance ) then              
+                  call radiance_ex_obserr(radmod,nchanl,clw_obs,clw_guess_retrieval     ,tnoise,tnoise_cld,error0)
+              else
+                  call radiance_ex_obserr(radmod,nchanl,clw_obs,clw_guess_retrieval_nobc,tnoise,tnoise_cld,error0)
+              endif
 
-              !if (mype==150) write(6,*) 'before ng table: error0 = ', error0             
- 
+              error_sym_cld = error0 ! make a copy of the original symmetric cloud error
+                                     ! error_sym_cld will be used if error0 is replaced by the non-Gaussian errors
+
+              ! add channel sensitivity test for all-sky channels:
+              amsua_ng_chanls=0 ! an array for the channels that use non-Gaussian obs error
+              atms_ng_chanls=0  ! an array for the channels that use non-Gaussian obs error
+
+              select case (trim(channel_sensitivity_test))
+                 case ('amsua_1')
+                    amsua_ng_chanls=1
+                    atms_ng_chanls =1
+                 case ('amsua_2')
+                    amsua_ng_chanls=2
+                    atms_ng_chanls =2
+                 case ('amsua_3')
+                    amsua_ng_chanls=3
+                    atms_ng_chanls =3
+                 case ('amsua_4')
+                    amsua_ng_chanls=4
+                    atms_ng_chanls =5
+                 case ('amsua_5')
+                    amsua_ng_chanls=5
+                    atms_ng_chanls =6
+                 case ('amsua_15')
+                    amsua_ng_chanls=15
+                    atms_ng_chanls =16
+                 case ('atms_17')
+                    atms_ng_chanls =17
+                 case ('atms_18')
+                    atms_ng_chanls =18
+                 case ('atms_19')
+                    atms_ng_chanls =19
+                 case ('atms_20')
+                    atms_ng_chanls =20
+                 case ('atms_21')
+                    atms_ng_chanls =21
+                 case ('atms_22')
+                    atms_ng_chanls =22
+                 case ('surface_channels')
+                    amsua_ng_chanls(1:2)=(/1,2/)
+                    atms_ng_chanls(1:3) =(/1,2,15/)
+                 case default
+                    amsua_ng_chanls(1:6)=(/1,2,3,4,5,15/)
+                    atms_ng_chanls(1:13)=(/1,2,3,4,5,6,16,17,18,19,20,21,22/)
+              end select
+
+
               ! overwrite the error for selected non-gaussian channels using the
               ! new subroutine:
 
               if (ng_error_amsua .and. amsua) then
-                 !IF (mype==109) write(6,*) 'ich = ',ich
 
-                 !IF (mype==109) write(6,*) 'before changing the error: ', error0 
-                 !IF (mype==109) write(6,*) 'sym cld = ', 0.5*(clw_obs + clw_guess_retrieval)
-
-                 amsua_ng_chanls=[1,2,3,4,5,15]
+                 !amsua_ng_chanls=[1,2,3,4,5,15]
                  do i=1,nchanl
+
                     if ( ANY(amsua_ng_chanls == i) ) then
                        ! Note that the subroutine "radiance_ex_obserr_evolve_gauss" does not work over all channel
                        ! instead, it works one channel by one channel:
@@ -1482,7 +1673,7 @@ contains
 
               elseif (ng_error_atms .and. atms) then
 
-                 atms_ng_chanls=[1,2,3,4,5,6,16,17,18,19,20,21,22]
+                 !atms_ng_chanls=[1,2,3,4,5,6,16,17,18,19,20,21,22]
 
                  do i=1,nchanl
                     if ( ANY(atms_ng_chanls == i) ) then
@@ -1544,7 +1735,20 @@ contains
            if(tnoise(i) < 1.e4_r_kind .or. (channel_passive(mm) .and. rad_diagsave) &
                   .or. (passive_bc .and. channel_passive(mm)))then
               varinv(i)     = varinv(i)/error0(i)**2
-              errf(i)       = error0(i)
+
+              ! CCH (2024/08/28)
+              ! Note that error_sym_cld != error0 only if ng_error_amsua, ng_error_atms is true
+              ! In these cases, error0 will be replaced by the "ng errors",
+              ! also the gross error check criteria will be changed (see below gross error check block)
+              ! Here is a function to retain the (original) gross error check criteria using error_sym_cld,
+              ! which is a copy of the (original) symmetric cloud error
+
+              if ( use_symcld_gross_error_check ) then ! CCH: if using the original symmetric cloud error as QC & gross error check criteria
+                 errf(i) = error_sym_cld(i)
+              else
+                 errf(i) = error0(i)
+              endif
+
            else
               if(id_qc(i) == igood_qc) id_qc(i)=ifail_satinfo_qc
               varinv(i)     = zero
@@ -1847,19 +2051,29 @@ contains
                     ! out errorneous observations. Also, this bound should not
                     ! be too small to kick out observations with small
                     ! innovations
-                    elseif ( ng_error_amsua ) then
+                    elseif ( ng_error_amsua .and. ANY(amsua_ng_chanls == i) .and. .not. use_symcld_gross_error_check ) then
                        errf(i) = 5.0_r_kind*errf(i)
 
                     else
                        errf(i) = three*errf(i)
 
                     endif
+
                  else if(radmod%rtype == 'atms' .and. (i <= 6 .or. i>=16) ) then
                     if (radmod%lprecip .and. .not. allsky_gfdl) then
                        errf(i) = min(2.5_r_kind*errf(i),10.0_r_kind)
+
+                    ! CCH: non-Gaussian error does not need a strict bound on the
+                    ! gross error check. This bound should only be used to kick
+                    ! out errorneous observations. Also, this bound should not
+                    ! be too small to kick out observations with small
+                    ! innovations
+                    elseif ( ng_error_atms .and. ANY(amsua_ng_chanls == i) .and. .not. use_symcld_gross_error_check ) then
+                       errf(i) = 5.0_r_kind*errf(i)
                     else
                        errf(i) = min(three*errf(i),10.0_r_kind)
                     endif
+
                  else if(radmod%rtype == 'gmi') then
                     errf(i) = min(2.0_r_kind*errf(i),ermax_rad(m))
                  else if (radmod%rtype/='amsua' .and. radmod%rtype/='atms' .and. radmod%rtype/='gmi' .and. radmod%lcloud4crtm(i)>=0) then
@@ -2074,8 +2288,12 @@ contains
 
               m = ich(i)
               if(luse(n))then
-                 drad    = tbc0(i)*cld_rbc_idx(i)
-                 dradnob = tbcnob(i)*cld_rbc_idx(i)
+                 ! CCH: change the data control to VarBC
+                 !drad    = tbc0(i)*cld_rbc_idx(i)
+                 !dradnob = tbcnob(i)*cld_rbc_idx(i)
+                 drad    = tbc0(i)*cld_rbc_idx_varbc(i)
+                 dradnob = tbcnob(i)*cld_rbc_idx_varbc(i)
+
                  varrad  = tbc(i)*varinv(i)
                  stats(1,m)  = stats(1,m) + one              !number of obs
                  stats(3,m)  = stats(3,m) + drad             !obs-mod(w_biascor)
@@ -2115,7 +2333,9 @@ contains
 
 !                   summation of observation number
                     if (newpc4pred) then
-                       ostats(m)  = ostats(m) + cld_rbc_idx(i)
+                       ! CCH:
+                       !ostats(m)  = ostats(m) + cld_rbc_idx(i)
+                       ostats(m) = ostats(m) + cld_rbc_idx_varbc(i)
                     end if
                  end if
 
@@ -2130,7 +2350,9 @@ contains
 !                summation of observation number,
 !                skip ostats accumulation for channels without coef. initialization 
                  if (newpc4pred .and. luse(n) .and. any(predx(:,m)/=zero)) then
-                    ostats(m)  = ostats(m) + cld_rbc_idx(i)
+                    ! CCH
+                    !ostats(m)  = ostats(m) + cld_rbc_idx(i)
+                    ostats(m) = ostats(m) + cld_rbc_idx_varbc(i)
                  end if
                  iccm=iccm+1
               end if
@@ -2198,8 +2420,12 @@ contains
                     my_head%icx(iii)= m                         ! channel index
 
                     do k=1,npred
-                       my_head%pred(k,iii)=pred(k,ii)*max(cld_rbc_idx(ii),cld_rbc_idx2(ii))*upd_pred(k)
+                       ! CCH
+                       ! is "upd_pred" never actually used ?!
+                       !my_head%pred(k,iii)=pred(k,ii)*max(cld_rbc_idx(ii),cld_rbc_idx2(ii))*upd_pred(k)
+                       my_head%pred(k,iii)=pred(k,ii)*cld_rbc_idx_varbc(ii)*upd_pred(k)
                     end do
+
 
                     do k=1,nsigradjac
                        my_head%dtb_dvar(k,iii)=jacobian(k,ii)
@@ -2368,7 +2594,9 @@ contains
                    
                     my_headm%iccerr(iii)=ncr                     ! channel index
                     do k=1,npred
-                       my_headm%pred(k,iii)=pred(k,ii)*upd_pred(k)*max(cld_rbc_idx(ii),cld_rbc_idx2(ii))
+                    ! CCH
+                    !   my_headm%pred(k,iii)=pred(k,ii)*upd_pred(k)*max(cld_rbc_idx(ii),cld_rbc_idx2(ii))
+                        my_headm%pred(k,iii)=pred(k,ii)*upd_pred(k)*cld_rbc_idx_varbc(ii)
                     end do
 
                     my_headm%ich(iii)=ii
@@ -2434,6 +2662,28 @@ contains
   return
 
   contains
+
+  ! CCH (2024/12/24)
+  ! triangular piecewise function for the predictor
+
+  function triangular_piecewise_predictor(x, xl, xc, xr) result(y)
+    implicit none 
+    real(r_kind), intent(in) :: x, xl, xc, xr ! (xl,xc,xr) = (left, center, right)
+    real(r_kind) :: y
+
+    if (x <= xl) then
+      y = 0.0
+    else if (x > xl .and. x <= xc) then
+      y = (x - xl) / (xc - xl)
+    else if (x > xc .and. x <= xr) then
+      y = (x - xr) / (xc - xr)
+    else
+      y = 0.0
+    endif
+
+  end function triangular_piecewise_predictor
+
+
   function tailNode_typecast_(oll) result(ptr_)
 !>  Cast the tailNode of oll to an radNode, as in
 !>      ptr_ => typecast_(tailNode_(oll))
@@ -2812,9 +3062,6 @@ contains
     type(obs_diag),pointer:: obsptr     ! not yet in use
         ! obsptr => odiags(ich_diag(i)); for i=1,nchanl_diag
 
-    ! CCH: temporary variable to turn off the original save_jacobian code
-    logical:: save_jacobian_orig
-
     ! CCH: tempoaray variable
     character(len=50):: cloud_type_name, netcdf_var_name
 
@@ -2887,7 +3134,9 @@ contains
                  call nc_diag_metadata_to_single("Vegetation_Fraction",surface(1)%vegetation_fraction  )
                  call nc_diag_metadata_to_single("Snow_Depth",surface(1)%snow_depth          )
                  call nc_diag_metadata_to_single("tpwc",tpwc_obs                     )
-                 call nc_diag_metadata_to_single("clw_guess_retrieval",clw_guess_retrieval            )
+                 call nc_diag_metadata_to_single("clw_guess_retrieval",     clw_guess_retrieval            )
+                 call nc_diag_metadata_to_single("clw_guess_retrieval_nobc",clw_guess_retrieval_nobc       ) ! retrieved CLW without BC
+
 
                  call nc_diag_metadata_to_single("Sfc_Wind_Speed",surface(1)%wind_speed          )
                  call nc_diag_metadata_to_single("Cloud_Frac",cld                            )
@@ -2929,8 +3178,19 @@ contains
                  errinv = sqrt(varinv0(ich_diag(i)))
                  call nc_diag_metadata_to_single("Inverse_Observation_Error",errinv           )
 
+                 !  CCH: record whether the observation has been fed into VarBC for minimization
+                 call nc_diag_metadata_to_single("Cloud_Displacement_Index", cld_rbc_idx(ich_diag(i))  )           ! "cloud displacement" from Zhu 2016
+                 !if ( trim(varbc_data_control) /= 'default' ) then
+                 call nc_diag_metadata_to_single("VarBC_Data_Control_Index", cld_rbc_idx_varbc(ich_diag(i))  )  ! Index to control the data for VarBC
+                 !endif
+
                  if (radmod%lcloud_fwd) then
-                    call nc_diag_metadata_to_single("Sym_Observation_Error",error0(ich_diag(i)))  ! symmetric observation error
+                    ! CCH: save both of the symmetric error and non-Gaussian error:
+                    call nc_diag_metadata_to_single("Sym_Observation_Error",error_sym_cld(ich_diag(i)))  ! symmetric observation error
+                    call nc_diag_metadata_to_single("Non_Gaussian_Error",   error0(ich_diag(i)))  ! non-Gaussian observation error
+                                                                                                  ! only meaningful if using
+                                                                                                  ! ng_error_amsua, ng_error_atms
+                                                                                                  ! =true
                     if (allsky_verbose) &
                     call nc_diag_metadata_to_single("Cloud_Effect",cldeff_obs(ich_diag(i))) ! cloud effect w BC
                     if (crtm_overlap < 5) &
@@ -2938,13 +3198,13 @@ contains
                  endif
                  if (save_jacobian .and. allocated(idnames)) then
                  call nc_diag_metadata_to_single("Observation_scaled",tb_obs(ich_diag(i))   )     ! observed brightness temperature (K) scaled by R^{-1/2}
-                 call nc_diag_metadata_to_single("Obs_Minus_Forecast_adjusted_scaled",tbc(ich_diag(i)  )   )     ! observed - simulated Tb with bias corrrection (K) scaled by R^{-1/2}
+                 call nc_diag_metadata_to_single("Obs_Minus_Forecast_adjusted_scaled",tbc(ich_diag(i) )  )  ! observed - simulated Tb with bias corrrection (K) scaled by R^{-1/2}
                  errinv = sqrt(varinv(ich_diag(i)))
                  call nc_diag_metadata_to_single("Inverse_Observation_Error_scaled",errinv           )
                  endif
 
                  ! CCH: rewrite the output of Jacobian/Inner domain variables for radiance observations
-                 if (save_jacobian) then
+                 if (save_jacobian_CCH) then
                     ! the input model state to CRTM -- surface variables
                     call nc_diag_metadata_to_single("Inner_domain_U", u_in) 
                     call nc_diag_metadata_to_single("Inner_domain_V", v_in) 
@@ -2987,8 +3247,7 @@ contains
 
 
 
-                 save_jacobian_orig = .false. ! turn off the save of the original Jacobian code below
-                 if (save_jacobian_orig) then
+                 if (save_jacobian) then
                     j = 1
                     do ii = 1, nvarjac
                        state_ind = getindex(svars3d, radjacnames(ii))

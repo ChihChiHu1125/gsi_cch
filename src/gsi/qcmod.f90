@@ -3648,6 +3648,11 @@ subroutine qc_amsua(nchanl,is,ndat,nsig,npred,sea,land,ice,snow,mixed,luse,   &
         dtbf=demisf*abs(emissivity_k(i))+dtempf*abs(ts(i))
         term=dtbf*dtbf
         if(i <= ich536 .or. i == ich890)then
+
+           ! CCH (2025/01/30) 
+           ! this does not have any effect for all-sky mode
+           ! as predchan(3,:) are exactly zero for all-sky channels
+
 !          Adjust observation error based on magnitude of liquid
 !          water correction.  0.2 is empirical factor
            term=term+0.2_r_kind*(predchan(3,i)*pred(3,i))**2

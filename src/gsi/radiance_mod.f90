@@ -34,6 +34,11 @@ module radiance_mod
   use kinds, only: r_kind,i_kind
   use constants, only: zero,half
   use mpimod, only: mype
+
+! CCH (2024/08/22)
+  use radinfo, only: varbc_data_control, cld_cld_varbc_constraint
+
+
   implicit none
   save
 
@@ -276,6 +281,8 @@ contains
        if (n_aerosols_fwd>0) write(6,*) 'radiance_mode_init: aerosol_names_fwd=',aerosol_names_fwd
        write(6,*) 'radiance_mode_init: n_aerosols_jac=',n_aerosols_jac
        if (n_aerosols_jac>0) write(6,*) 'radiance_mode_init: aerosol_names_jac=',aerosol_names_jac
+
+
     end if
     
   end subroutine radiance_mode_init
@@ -1674,8 +1681,9 @@ contains
 
   end subroutine radiance_ex_obserr_2
 
-  subroutine radiance_ex_biascor_1(radmod,nchanl,tsim_bc,tsavg5,zasat, & 
-                       clw_guess_retrieval,clwp_amsua,cld_rbc_idx,ierrret)
+  subroutine radiance_ex_biascor_1(radmod,nchanl,tsim,tsim_bc,tsavg5,zasat, & 
+                       clw_guess_retrieval,clwp_amsua,cld_rbc_idx, ierrret, &
+                       use_bc_clw_for_cloud_mismatch, cld_rbc_idx_varbc)
 !$$$  subprogram documentation block
 !                .      .    .
 ! subprogram:    radiance_ex_biascor_1
@@ -1703,27 +1711,103 @@ contains
 
     integer(i_kind)                   ,intent(in   ) :: nchanl
     real(r_kind),dimension(nchanl)    ,intent(in   ) :: tsim_bc
+! CCH: added 2024/12/18
+    real(r_kind),dimension(nchanl)    ,intent(in   ) :: tsim
+
     real(r_kind)                      ,intent(in   ) :: tsavg5,zasat
     real(r_kind),dimension(nchanl)    ,intent(inout) :: cld_rbc_idx
+
+! CCH:: added 2024/08/22
+! add new handle to separate the effect of 
+! (1) SDOEI: i.e., when cld_rbc_idx = 0, add additional inflation (see qc_amsua for detail)
+! (2) varbc: whether the obs goes into varbc for minimization or not
+! Note that now, 
+! cld_rbc_idx:       control for the SDOEI
+! cld_rbc_idx_varbc: control for whether the obs goes into varbc 
+    real(r_kind),dimension(nchanl)    ,intent(inout), optional :: cld_rbc_idx_varbc
+
+! CCH: whether to use biased corrected TB to calculate CLW for cloud mismatch test
+    logical                           ,intent(in   ) :: use_bc_clw_for_cloud_mismatch
+
     real(r_kind)                      ,intent(inout) :: clwp_amsua
     real(r_kind)                      ,intent(inout) :: clw_guess_retrieval
+    real(r_kind)                                     :: clw_guess_retrieval_nobc
     type(rad_obs_type)                ,intent(in)    :: radmod
     integer(i_kind)                   ,intent(  out) :: ierrret
 
     integer(i_kind) :: i
     real(r_kind),dimension(nchanl) :: cclr
+    real(r_kind) :: clw_model
+
+    integer(i_kind), allocatable :: low_sens_ch(:)
+
+
+! CCH: 2025/02/06
+! This is used for varbc_data_control = 'clr_clr_and_cld_cld_low'
+    if ( nchanl == 22 ) then ! ATMS
+        allocate(low_sens_ch(6))
+        low_sens_ch = (/1,2,3,4,5,16/)
+    else ! AMSUA
+        allocate(low_sens_ch(5))
+        low_sens_ch = (/1,2,3,4,15/)
+    endif
 
     do i=1,nchanl
        cclr(i)=radmod%cclr(i)
     end do
 
 !   call ret_amsua(tb_obs,nchanl,tsavg5,zasat,clwp_amsua,ierrret)
-    call ret_amsua(tsim_bc,nchanl,tsavg5,zasat,clw_guess_retrieval,ierrret) 
+
+! CCH: 2024/12/18
+    if (use_bc_clw_for_cloud_mismatch) then
+       call ret_amsua(tsim_bc,nchanl,tsavg5,zasat,clw_guess_retrieval,ierrret)
+       clw_model = clw_guess_retrieval ! use bias corrected TB for CLW
+    else
+       call ret_amsua(tsim,   nchanl,tsavg5,zasat,clw_guess_retrieval_nobc,ierrret)
+       clw_model = clw_guess_retrieval_nobc
+    endif
 
     do i=1,nchanl
        if (radmod%lcloud4crtm(i)<0) cycle
-       if ((clwp_amsua-cclr(i))*(clw_guess_retrieval-cclr(i))<zero  &
-          .and. abs(clwp_amsua-clw_guess_retrieval)>=0.005_r_kind) cld_rbc_idx(i)=zero
+       if ((clwp_amsua-cclr(i))*(clw_model-cclr(i))<zero  &
+          .and. abs(clwp_amsua-clw_model)>=0.005_r_kind) cld_rbc_idx(i)=zero
+
+       ! CCH: add new handles to control data goes into varbc:
+       if (present(cld_rbc_idx_varbc)) then
+          select case (trim(varbc_data_control))
+          case ('only_clr_clr')
+             if ( (clwp_amsua>cclr(i)).or.(clw_model>cclr(i)) ) cld_rbc_idx_varbc(i)=zero
+
+          case ('only_clr_clr_low')
+             ! only lower tropospheric sensitive channel uses the "only-clr-clr" data
+             ! other all-sky channels follow the original VarBC (stricter)
+             if ( ANY(i == low_sens_ch) ) then
+                 if ( (clwp_amsua>cclr(i)).or.(clw_model>cclr(i)) ) cld_rbc_idx_varbc(i)=zero
+             else ! follow the original criteria (more relaxed)
+                cld_rbc_idx_varbc(i)=cld_rbc_idx(i)
+             endif
+
+          case ('clr_clr_and_cld_cld')
+             ! cld_cld_varbc_constraint is used to define the "cloudy-consistent" data
+             ! to go in varbc for minimization
+             if (    (clwp_amsua-cclr(i))*(clw_model-cclr(i))<zero  &
+                 .or. abs(clwp_amsua-clw_model)> cld_cld_varbc_constraint ) cld_rbc_idx_varbc(i)=zero
+
+          case ('clr_clr_and_cld_cld_low')
+             ! only lower tropospheric sensitive channel uses the "cloudy-consistent" data
+             ! other all-sky channels follow the original VarBC (stricter)
+             if ( ANY(i == low_sens_ch) ) then
+                if (    (clwp_amsua-cclr(i))*(clw_model-cclr(i))<zero  &
+                    .or. abs(clwp_amsua-clw_model)> cld_cld_varbc_constraint ) cld_rbc_idx_varbc(i)=zero
+             else ! follow the original criteria (more relaxed)
+                cld_rbc_idx_varbc(i)=cld_rbc_idx(i)
+             endif
+
+          case default
+             cld_rbc_idx_varbc(i)=cld_rbc_idx(i)
+          end select
+       endif
+
     end do
     return
 
